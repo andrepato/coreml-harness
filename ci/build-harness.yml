@@ -1,0 +1,47 @@
+name: Build CoreML Harness
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain versions
+        run: |
+          xcodebuild -version
+          swift --version
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate project
+        working-directory: app
+        run: xcodegen generate
+
+      - name: Build unsigned app (Release, iPad)
+        working-directory: app
+        run: |
+          xcodebuild build \
+            -project CoreMLHarness.xcodeproj \
+            -scheme CoreMLHarness \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath ../build/dd \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO
+
+      - name: Stage artifact
+        run: |
+          mkdir -p artifact
+          cp -R build/dd/Build/Products/Release-iphoneos/CoreMLHarness.app artifact/
+          du -sh artifact/CoreMLHarness.app
+          ls artifact/CoreMLHarness.app
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CoreMLHarness-app-unsigned
+          path: artifact
+          retention-days: 30
