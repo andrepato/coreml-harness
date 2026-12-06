@@ -20,7 +20,7 @@ from asc_harness import req  # noqa: E402
 
 APP_ID = None  # resolved at runtime from the bundle id
 VERSION = "1.0"
-BUILD = "1"
+BUILD = "2"
 TESTER_EMAIL = "andre.pato@gmail.com"
 TESTER_FIRST = "André"
 TESTER_LAST = "Oliveira"

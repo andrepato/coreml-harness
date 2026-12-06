@@ -1,5 +1,33 @@
 # CoreML Harness — Finish Runbook
 
+## BUILD 2 ADDENDUM (2026-12-06) — resumable background download
+
+André's report after three failed 3.05 GB attempts: Build 1's download was
+a foreground URLSession (`URLSessionConfiguration.default` in the old
+`downloadModel()`), a fresh task per attempt, no resume data ever read,
+no partial bytes persisted — every interruption restarted from byte 0.
+
+Build 2 (CFBundleVersion 2, upload_harness.py BUILD = "2", IPA
+CoreMLHarness-2.ipa) replaces it with `DownloadManager`:
+- Background URLSession (id `com.andrepato.coremlharness.modeldownload`),
+  32 MiB Range chunks; completed chunks append to
+  `Documents/model.zip.partial` (never deleted by failures); chunk state
+  in `model-download-state.json`; persisted task resume data in
+  `model-chunk.resumeData` is tried first on a new attempt, Range from the
+  partial's byte count is the fallback; a 200 answer to a Range request
+  restarts the attempt cleanly. HF Range verified live (206, 2026-12-06).
+- BGContinuedProcessingTask (iOS 26, wildcard id
+  `com.andrepato.coremlharness.download.*` in
+  BGTaskSchedulerPermittedIdentifiers + UIBackgroundModes [processing])
+  shows the system progress popup; progress mirrors real bytes including
+  resumed ones. AppDelegate wires handleEventsForBackgroundURLSession.
+- Ship chain identical to Build 1 (CI → artifact → sign ONCE with
+  ZBPR7JT28F → upload/poll/finalize), with BUILD bumped to "2" in
+  upload_harness.py and project.yml.
+
+---
+
+
 State at handover (2026-12-05 ~22:30 CET): everything that can be done
 without a browser is DONE. Two web-UI items remain — the same two as the
 RenderSpike chain (BUILD-LOG "FINISH RUNBOOK"). After they land, the

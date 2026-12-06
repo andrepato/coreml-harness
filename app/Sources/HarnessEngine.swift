@@ -54,8 +54,20 @@ final class HarnessEngine: ObservableObject {
     let seed: UInt32 = 42
     let guidanceScale: Float = 7.0
 
-    private var downloadDelegate: DownloadDelegate?
+    /// Bytes safely on disk in the partial download (Build 2 resume).
+    @Published var partialBytes: Int64 = 0
+    /// Bytes that were already on disk when the current attempt started.
+    @Published var resumedFromBytes: Int64 = 0
+
     private var logFileURL: URL
+
+    static func mbText(_ bytes: Int64) -> String {
+        let v = Double(bytes) / 1_000_000
+        return v >= 100 ? String(format: "%.0f", v) : String(format: "%.1f", v)
+    }
+    var totalMBText: String { Self.mbText(Self.packageZipBytes) }
+    var partialMBText: String { Self.mbText(partialBytes) }
+    var resumedMBText: String { Self.mbText(resumedFromBytes) }
 
     // MARK: - Paths
 
@@ -75,11 +87,85 @@ final class HarnessEngine: ObservableObject {
         if let existing = try? String(contentsOf: logFileURL, encoding: .utf8) {
             logText = existing
         }
+        wireDownloadManager()
         refreshModelState()
         log("=== CoreML Harness launch ===")
         log("device: \(Self.hardwareModel()) / \(UIDevice.current.systemName) \(UIDevice.current.systemVersion)")
         log("package: \(Self.packageRepo) — \(Self.packageVariant)")
         log("baked size: \(Self.bakedSize); compute units: \(Self.computeUnitsLabel)")
+        let partial = DownloadManager.shared.partialBytes()
+        partialBytes = partial
+        if partial > 0 && modelState != .ready {
+            log("partial download detected at launch: \(partial) of \(Self.packageZipBytes) bytes on disk — resume available")
+        }
+        DownloadManager.shared.reportCurrentState()
+    }
+
+    // MARK: - Download manager wiring (Build 2: background + resumable)
+
+    private func wireDownloadManager() {
+        let manager = DownloadManager.shared
+        manager.configure(url: Self.packageURL, expectedBytes: Self.packageZipBytes)
+        manager.attach(
+            onLog: { [weak self] line in
+                self?.log(line)
+            },
+            onProgress: { [weak self] downloaded, total, mbps in
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.partialBytes = downloaded
+                    self.downloadFraction = total > 0 ? Double(downloaded) / Double(total) : 0
+                    self.downloadMBps = mbps
+                    ContinuedDownload.update(downloaded: downloaded, expected: total)
+                }
+            },
+            onBecameActive: { [weak self] in
+                Task { @MainActor in
+                    guard let self else { return }
+                    if self.modelState != .ready && self.modelState != .unzipping {
+                        self.modelState = .downloading
+                        self.statusLine = "Downloading model package…"
+                    }
+                }
+            },
+            onComplete: { [weak self] file in
+                Task { @MainActor in
+                    self?.handleDownloadedFile(file)
+                }
+            },
+            onFailure: { [weak self] message, partial in
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.partialBytes = partial
+                    self.modelState = .failed("Download failed: \(message)")
+                    self.statusLine = ""
+                    ContinuedDownload.finish(success: false)
+                }
+            })
+        ContinuedDownload.onExpiration = {
+            DownloadManager.shared.cancelCurrentTaskProducingResumeData(
+                reason: "BGContinuedProcessingTask expiration/cancel")
+        }
+        ContinuedDownload.stateProvider = { [weak self] in
+            (active: DownloadManager.shared.isActive, finished: self?.modelState == .ready)
+        }
+    }
+
+    private func handleDownloadedFile(_ file: URL) {
+        ContinuedDownload.finish(success: true)
+        do {
+            let fm = FileManager.default
+            if fm.fileExists(atPath: zipURL.path) { try fm.removeItem(at: zipURL) }
+            try fm.moveItem(at: file, to: zipURL)
+            let size = (try? fm.attributesOfItem(atPath: zipURL.path)[.size] as? NSNumber)?.int64Value ?? -1
+            log("download complete: \(size) bytes on disk (expected \(Self.packageZipBytes))")
+            partialBytes = 0
+            resumedFromBytes = 0
+            unzipModel()
+        } catch {
+            modelState = .failed("Saving download failed: \(error.localizedDescription)")
+            log("download save FAILED: \(error.localizedDescription)")
+        }
     }
 
     func refreshModelState() {
@@ -87,6 +173,9 @@ final class HarnessEngine: ObservableObject {
             modelState = .ready
         } else if modelState != .downloading && modelState != .unzipping {
             modelState = .missing
+        }
+        if modelState != .downloading {
+            partialBytes = DownloadManager.shared.partialBytes()
         }
     }
 
@@ -129,48 +218,30 @@ final class HarnessEngine: ObservableObject {
         case .missing, .failed: break
         default: return
         }
+        let already = DownloadManager.shared.partialBytes()
+        resumedFromBytes = already
+        partialBytes = already
         modelState = .downloading
-        downloadFraction = 0
-        statusLine = "Downloading model package…"
-        log("download start: \(Self.packageURL.absoluteString) (\(Self.packageZipBytes) bytes)")
-        let delegate = DownloadDelegate()
-        downloadDelegate = delegate
-        delegate.onProgress = { [weak self] fraction, mbps in
-            Task { @MainActor in
-                self?.downloadFraction = fraction
-                self?.downloadMBps = mbps
-            }
-        }
-        delegate.onComplete = { [weak self] tempURL, error in
+        downloadFraction = Self.packageZipBytes > 0 ? Double(already) / Double(Self.packageZipBytes) : 0
+        statusLine = already > 0 ? "Resuming download…" : "Downloading model package…"
+        log("download start requested: \(Self.packageURL.absoluteString) (\(Self.packageZipBytes) bytes); already on disk: \(already) bytes")
+        DownloadManager.shared.startOrResume { [weak self] outcome in
             Task { @MainActor in
                 guard let self else { return }
-                if let error {
-                    self.modelState = .failed("Download failed: \(error.localizedDescription)")
-                    self.statusLine = ""
-                    self.log("download FAILED: \(error.localizedDescription)")
-                    return
-                }
-                guard let tempURL else {
-                    self.modelState = .failed("Download failed: no file")
-                    return
-                }
-                do {
-                    let fm = FileManager.default
-                    if fm.fileExists(atPath: self.zipURL.path) { try fm.removeItem(at: self.zipURL) }
-                    try fm.moveItem(at: tempURL, to: self.zipURL)
-                    let size = (try? fm.attributesOfItem(atPath: self.zipURL.path)[.size] as? NSNumber)?.int64Value ?? -1
-                    self.log("download complete: \(size) bytes on disk")
-                    self.unzipModel()
-                } catch {
-                    self.modelState = .failed("Saving download failed: \(error.localizedDescription)")
-                    self.log("download save FAILED: \(error.localizedDescription)")
+                switch outcome {
+                case .started(_, let fromBytes, _):
+                    self.resumedFromBytes = fromBytes
+                    // User-initiated start: register the continued-
+                    // processing task so the system progress popup shows
+                    // while the app is backgrounded (André's standing
+                    // rule, 2026-11-29).
+                    ContinuedDownload.submit(expectedBytes: Self.packageZipBytes,
+                                             log: { [weak self] line in self?.log(line) })
+                case .alreadyActive, .alreadyComplete:
+                    break
                 }
             }
         }
-        let config = URLSessionConfiguration.default
-        let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
-        delegate.session = session
-        session.downloadTask(with: Self.packageURL).resume()
     }
 
     private func unzipModel() {
@@ -207,6 +278,10 @@ final class HarnessEngine: ObservableObject {
 
     func deleteModel() {
         let fm = FileManager.default
+        DownloadManager.shared.cancelAndDeleteAll()
+        ContinuedDownload.finish(success: false)
+        partialBytes = 0
+        resumedFromBytes = 0
         try? fm.removeItem(at: documentsURL.appendingPathComponent("coreml-sdxl-ios"))
         try? fm.removeItem(at: zipURL)
         generatedImage = nil
@@ -440,48 +515,5 @@ final class HarnessEngine: ObservableObject {
     }
 }
 
-// MARK: - Download delegate
-
-private final class DownloadDelegate: NSObject, URLSessionDownloadDelegate {
-    var session: URLSession?
-    var onProgress: ((Double, Double) -> Void)?
-    var onComplete: ((URL?, Error?) -> Void)?
-    private var startDate = Date()
-    private var lastBytes: Int64 = 0
-    private var lastTime = Date()
-
-    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
-                    didWriteData bytesWritten: Int64, totalBytesWritten: Int64,
-                    totalBytesExpectedToWrite: Int64) {
-        let now = Date()
-        let dt = now.timeIntervalSince(lastTime)
-        if dt >= 0.5 {
-            let mbps = Double(totalBytesWritten - lastBytes) / dt / 1_048_576
-            lastBytes = totalBytesWritten
-            lastTime = now
-            let total = totalBytesExpectedToWrite > 0 ? totalBytesExpectedToWrite : HarnessEngine.packageZipBytes
-            onProgress?(Double(totalBytesWritten) / Double(total), mbps)
-        }
-    }
-
-    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
-        // Must move synchronously-ish: the temp file is deleted after this returns.
-        let stash = FileManager.default.temporaryDirectory.appendingPathComponent("model-download.zip")
-        try? FileManager.default.removeItem(at: stash)
-        do {
-            try FileManager.default.moveItem(at: location, to: stash)
-            onComplete?(stash, nil)
-        } catch {
-            onComplete?(nil, error)
-        }
-        _ = startDate
-    }
-
-    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        // Success is reported via didFinishDownloadingTo; only forward errors here.
-        if let error {
-            onComplete?(nil, error)
-        }
-        session.finishTasksAndInvalidate()
-    }
-}
+// Build 1's foreground DownloadDelegate was removed in Build 2: downloads
+// are owned by DownloadManager (background URLSession, chunked, resumable).

@@ -26,9 +26,22 @@ struct ContentView: View {
                 Section {
                     switch engine.modelState {
                     case .missing:
-                        Button("Download model package (3.05 GB)") { engine.downloadModel() }
+                        if engine.partialBytes > 0 {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("Partial download on disk: \(engine.partialMBText) of \(engine.totalMBText) MB")
+                                    .font(.footnote.monospaced())
+                                Button("Resume download") { engine.downloadModel() }
+                            }
+                        } else {
+                            Button("Download model package (3.05 GB)") { engine.downloadModel() }
+                        }
                     case .downloading:
                         VStack(alignment: .leading, spacing: 6) {
+                            if engine.resumedFromBytes > 0 {
+                                Text("Resuming — \(engine.resumedMBText) of \(engine.totalMBText) MB already downloaded")
+                                    .font(.footnote.monospaced())
+                                    .foregroundStyle(.secondary)
+                            }
                             ProgressView(value: engine.downloadFraction)
                             Text(String(format: "Downloading… %.1f%% at %.1f MB/s",
                                         engine.downloadFraction * 100, engine.downloadMBps))
@@ -47,7 +60,12 @@ struct ContentView: View {
                     case .failed(let message):
                         VStack(alignment: .leading, spacing: 6) {
                             Text(message).font(.footnote).foregroundStyle(.red)
-                            Button("Retry download") { engine.downloadModel() }
+                            if engine.partialBytes > 0 {
+                                Text("Progress kept: \(engine.partialMBText) of \(engine.totalMBText) MB downloaded — resuming continues from there.")
+                                    .font(.footnote.monospaced())
+                                    .foregroundStyle(.secondary)
+                            }
+                            Button(engine.partialBytes > 0 ? "Resume download" : "Retry download") { engine.downloadModel() }
                         }
                     }
                     if !engine.statusLine.isEmpty && engine.modelState != .downloading {
