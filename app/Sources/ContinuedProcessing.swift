@@ -30,9 +30,9 @@ enum ContinuedDownload {
         Controller.shared.registerPersisted()
     }
 
-    static func submit(expectedBytes: Int64, log: @escaping (String) -> Void) {
+    static func submit(expectedBytes: Int64, subtitle: String, log: @escaping (String) -> Void) {
         guard #available(iOS 26.0, *) else { return }
-        Controller.shared.submit(expectedBytes: expectedBytes, log: log)
+        Controller.shared.submit(expectedBytes: expectedBytes, subtitle: subtitle, log: log)
     }
 
     static func update(downloaded: Int64, expected: Int64) {
@@ -98,7 +98,7 @@ private final class Controller {
 
     // MARK: - Submission
 
-    func submit(expectedBytes: Int64, log: @escaping (String) -> Void) {
+    func submit(expectedBytes: Int64, subtitle: String, log: @escaping (String) -> Void) {
         logger = log
         let id = Self.identifierPrefix + "." + UUID().uuidString
         lock.lock()
@@ -115,7 +115,7 @@ private final class Controller {
         let request = BGContinuedProcessingTaskRequest(
             identifier: id,
             title: "Downloading model package",
-            subtitle: "CoreML Harness — 3.05 GB model package")
+            subtitle: subtitle)
         request.strategy = .queue
         do {
             try BGTaskScheduler.shared.submit(request)

@@ -33,6 +33,26 @@ final class DownloadManager: NSObject, URLSessionDownloadDelegate {
     /// this with its own constant (same value) at init.
     static let defaultExpectedBytes: Int64 = 3_052_964_832
 
+    // MARK: - Per-package storage (Build 3)
+
+    /// Build 3 downloads TWO packages (Apple's + our fp16 conversion).
+    /// The chunk/resume engine is unchanged from Build 2; only the on-disk
+    /// file names are namespaced per package so each package keeps its own
+    /// partial + state + resume data. The engine guarantees configure() is
+    /// only ever called with a different prefix while no task is live
+    /// (the picker is locked during a download), so bookkeeping can be
+    /// re-anchored to the newly selected package's persisted state.
+    private(set) var storagePrefix: String = "model-apple"
+
+    /// The prefix for whichever package the user had selected last —
+    /// the AppDelegate bootstraps this manager before the engine exists,
+    /// so the initial prefix comes from the same persisted selection the
+    /// engine will read.
+    static var initialStoragePrefix: String {
+        UserDefaults.standard.string(forKey: "selectedPackageID") == "fp16"
+            ? "model-fp16" : "model-apple"
+    }
+
     enum StartOutcome {
         case alreadyActive
         case alreadyComplete
@@ -64,9 +84,9 @@ final class DownloadManager: NSObject, URLSessionDownloadDelegate {
     private var documentsURL: URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
     }
-    var partialURL: URL { documentsURL.appendingPathComponent("model.zip.partial") }
-    private var stateURL: URL { documentsURL.appendingPathComponent("model-download-state.json") }
-    private var resumeDataURL: URL { documentsURL.appendingPathComponent("model-chunk.resumeData") }
+    var partialURL: URL { documentsURL.appendingPathComponent("\(storagePrefix).zip.partial") }
+    private var stateURL: URL { documentsURL.appendingPathComponent("\(storagePrefix)-download-state.json") }
+    private var resumeDataURL: URL { documentsURL.appendingPathComponent("\(storagePrefix)-chunk.resumeData") }
 
     // MARK: - State (mutable fields touched only on `queue`, except the
     // lock-guarded `activeFlag`)
@@ -114,7 +134,9 @@ final class DownloadManager: NSObject, URLSessionDownloadDelegate {
         // delegate callback delivered right after launch accounts
         // correctly. The session itself is created lazily by liveSession()
         // because it needs `self` as its delegate.
-        if let s = DownloadManager.loadState(from: DownloadManager.stateFileURL) {
+        storagePrefix = DownloadManager.initialStoragePrefix
+        if let s = DownloadManager.loadState(
+            from: DownloadManager.stateFileURL(forPrefix: storagePrefix)) {
             attempt = s.attempt
             chunkStart = s.chunkStart
             currentChunkLength = s.chunkLength
@@ -138,16 +160,42 @@ final class DownloadManager: NSObject, URLSessionDownloadDelegate {
         return s
     }
 
-    private static var stateFileURL: URL {
+    private static func stateFileURL(forPrefix prefix: String) -> URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("model-download-state.json")
+            .appendingPathComponent("\(prefix)-download-state.json")
     }
 
     // MARK: - Setup
 
     func configure(url: URL, expectedBytes: Int64) {
+        configure(url: url, expectedBytes: expectedBytes, storagePrefix: storagePrefix)
+    }
+
+    /// Build 3: point the manager at a (possibly different) package.
+    /// A prefix change re-anchors the in-memory bookkeeping to that
+    /// package's persisted chunk state; the caller (HarnessEngine)
+    /// guarantees no task is live when the prefix changes.
+    func configure(url: URL, expectedBytes: Int64, storagePrefix: String) {
         targetURL = url
         self.expectedBytes = expectedBytes
+        guard storagePrefix != self.storagePrefix else { return }
+        self.storagePrefix = storagePrefix
+        currentTask = nil
+        currentTaskUsedResumeData = false
+        completedDelivered = false
+        completeConsumed = false
+        cancellingForResume = false
+        lastReportedDownloaded = 0
+        if let s = DownloadManager.loadState(from: stateURL) {
+            attempt = s.attempt
+            chunkStart = s.chunkStart
+            currentChunkLength = s.chunkLength
+        } else {
+            attempt = 0
+            chunkStart = 0
+            currentChunkLength = 0
+        }
+        log("download manager reconfigured for package storage '\(storagePrefix)'; partial on disk: \(partialBytes()) of \(expectedBytes) bytes")
     }
 
     func attach(onLog: @escaping (String) -> Void,

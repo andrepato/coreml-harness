@@ -5,24 +5,88 @@ import ZIPFoundation
 import UIKit
 import Photos
 
-/// Phase 0 harness engine: downloads Apple's pre-converted SDXL iOS package,
-/// runs MLStableDiffusionPipeline (XL) on it, and measures everything the
-/// spike scope asks for: load/compile time, per-step time, decode time,
-/// peak memory footprint, total time. All measurements are also written to
-/// a shareable diagnostics log (Documents/harness-log.txt).
+/// A downloadable model package the harness can run. Build 3 has two,
+/// forming the Phase 1 controlled experiment: identical model, identical
+/// recipe (SPLIT_EINSUM, chunked UNet, 96x96 latent, fp16-fix VAE) —
+/// the ONLY difference is weight precision.
+struct ModelPackage {
+    let id: String
+    let pickerLabel: String
+    let repoLabel: String
+    let variantLabel: String
+    let zipBytes: Int64
+    let zipURL: URL
+    let storagePrefix: String
+    /// Documents sub-directory holding everything for this package.
+    let resourcesRootName: String
+    /// Top folder inside the zip (and inside resourcesRootName after unzip).
+    let resourcesDirName: String
+    /// True when the zip ships .mlpackage files that must be compiled to
+    /// .mlmodelc on-device before the pipeline will load them.
+    let needsCompile: Bool
+
+    var sizeText: String { String(format: "%.2f GB", Double(zipBytes) / 1_000_000_000) }
+
+    static let apple = ModelPackage(
+        id: "apple",
+        pickerLabel: "Apple iOS (4-bit)",
+        repoLabel: "apple/coreml-stable-diffusion-xl-base-ios",
+        variantLabel: "split_einsum_compiled (SPLIT_EINSUM, MBP ~4.04-bit UNet, fp16-fix VAE)",
+        zipBytes: 3_052_964_832,
+        zipURL: URL(string: "https://huggingface.co/apple/coreml-stable-diffusion-xl-base-ios/resolve/main/coreml-stable-diffusion-xl-base-ios_split_einsum_compiled.zip")!,
+        storagePrefix: "model-apple",
+        resourcesRootName: "coreml-sdxl-ios",
+        resourcesDirName: "coreml-stable-diffusion-xl-base-ios_split_einsum_compiled",
+        needsCompile: false)
+
+    /// Our own conversion of the same stock SDXL base, run on Modal with
+    /// apple/ml-stable-diffusion 1.1.0's torch2coreml: fp16, no
+    /// palettization. URL/bytes pinned from the Phase 1 manifest
+    /// (see ~/workspace/coreml-phase1). PHASE1-PIN
+    static let fp16 = ModelPackage(
+        id: "fp16",
+        pickerLabel: "Ours fp16 (Modal)",
+        repoLabel: "stabilityai/stable-diffusion-xl-base-1.0, converted on Modal (Phase 1)",
+        variantLabel: "fp16 original (SPLIT_EINSUM, chunked UNet, fp16-fix VAE, NO quantization)",
+        zipBytes: 6_880_984_495, // manifest sha256 f0ad8d2a594a0e82d9c6678e01e96e08b20954a8d5215c3f2f8bbc58bf4d7616
+        zipURL: URL(string: "https://andre-pato--coreml-sdxl-fp16-serve-serve.us-east.modal.run/coreml-sdxl-fp16.zip")!,
+        storagePrefix: "model-fp16",
+        resourcesRootName: "coreml-sdxl-fp16",
+        resourcesDirName: "coreml-sdxl-fp16_split_einsum",
+        needsCompile: true)
+
+    static func named(_ id: String) -> ModelPackage {
+        id == fp16.id ? fp16 : apple
+    }
+}
+
+/// Phase 0/1 harness engine: downloads a pre-converted SDXL package
+/// (Apple's palettized iOS package, or our own fp16 conversion from
+/// Modal), compiles .mlpackage resources on-device when needed, runs
+/// MLStableDiffusionPipeline (XL), and measures everything the spike
+/// scope asks for: load/compile time, per-step time, decode time,
+/// peak memory footprint, total time. All measurements are also written
+/// to a shareable diagnostics log (Documents/harness-log.txt).
 @MainActor
 final class HarnessEngine: ObservableObject {
 
-    // MARK: - Package identity (Apple's stock pre-converted iOS package)
-
-    static let packageRepo = "apple/coreml-stable-diffusion-xl-base-ios"
-    static let packageVariant = "split_einsum_compiled (SPLIT_EINSUM, MBP ~4.04-bit UNet, fp16-fix VAE)"
-    static let packageZipName = "coreml-stable-diffusion-xl-base-ios_split_einsum_compiled.zip"
-    static let packageZipBytes: Int64 = 3_052_964_832
-    static let packageURL = URL(string: "https://huggingface.co/apple/coreml-stable-diffusion-xl-base-ios/resolve/main/coreml-stable-diffusion-xl-base-ios_split_einsum_compiled.zip")!
-    static let resourcesDirName = "coreml-stable-diffusion-xl-base-ios_split_einsum_compiled"
     static let bakedSize = "768x768 (latent 96x96, baked at conversion)"
     static let computeUnitsLabel = "cpuAndNeuralEngine (VAE decoder is forced to cpuAndGPU by Apple's pipeline)"
+    static let modelNames = ["TextEncoder", "TextEncoder2", "UnetChunk1", "UnetChunk2", "VAEDecoder"]
+
+    // MARK: - Package selection
+
+    @Published var selectedPackageID: String
+    var selectedPackage: ModelPackage { ModelPackage.named(selectedPackageID) }
+    /// The picker is locked while anything is in flight for the current
+    /// package (the DownloadManager serves one package at a time).
+    var packageSwitchLocked: Bool {
+        if isGenerating { return true }
+        switch modelState {
+        case .downloading, .unzipping, .compiling: return true
+        default: return DownloadManager.shared.isActive
+        }
+    }
 
     // MARK: - State
 
@@ -30,6 +94,7 @@ final class HarnessEngine: ObservableObject {
         case missing
         case downloading
         case unzipping
+        case compiling(String)
         case ready
         case failed(String)
     }
@@ -59,29 +124,47 @@ final class HarnessEngine: ObservableObject {
     /// Bytes that were already on disk when the current attempt started.
     @Published var resumedFromBytes: Int64 = 0
 
+    /// Per-model on-device compile summary for the fp16 package
+    /// (nil for Apple's pre-compiled package).
+    private(set) var compileSummary: String?
+    private var isCompiling = false
+
     private var logFileURL: URL
 
     static func mbText(_ bytes: Int64) -> String {
         let v = Double(bytes) / 1_000_000
         return v >= 100 ? String(format: "%.0f", v) : String(format: "%.1f", v)
     }
-    var totalMBText: String { Self.mbText(Self.packageZipBytes) }
+    var totalMBText: String { Self.mbText(selectedPackage.zipBytes) }
     var partialMBText: String { Self.mbText(partialBytes) }
     var resumedMBText: String { Self.mbText(resumedFromBytes) }
 
-    // MARK: - Paths
+    // MARK: - Paths (per package)
 
     private var documentsURL: URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
     }
-    private var zipURL: URL { documentsURL.appendingPathComponent("model.zip") }
-    private var resourcesURL: URL {
-        documentsURL.appendingPathComponent("coreml-sdxl-ios")
-            .appendingPathComponent(Self.resourcesDirName)
+    private func zipURL(for pkg: ModelPackage) -> URL {
+        documentsURL.appendingPathComponent("model-\(pkg.id).zip")
+    }
+    private func resourcesBaseURL(for pkg: ModelPackage) -> URL {
+        documentsURL.appendingPathComponent(pkg.resourcesRootName)
+    }
+    private func extractedURL(for pkg: ModelPackage) -> URL {
+        resourcesBaseURL(for: pkg).appendingPathComponent(pkg.resourcesDirName)
+    }
+    private func compiledURL(for pkg: ModelPackage) -> URL {
+        resourcesBaseURL(for: pkg).appendingPathComponent("compiled")
+    }
+    /// The directory handed to StableDiffusionPipeline: the extracted dir
+    /// for Apple's pre-compiled package, the compiled dir for ours.
+    private func activeResourcesURL(for pkg: ModelPackage) -> URL {
+        pkg.needsCompile ? compiledURL(for: pkg) : extractedURL(for: pkg)
     }
     var logURL: URL { logFileURL }
 
     init() {
+        selectedPackageID = UserDefaults.standard.string(forKey: "selectedPackageID") ?? ModelPackage.apple.id
         logFileURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("harness-log.txt")
         if let existing = try? String(contentsOf: logFileURL, encoding: .utf8) {
@@ -91,21 +174,53 @@ final class HarnessEngine: ObservableObject {
         refreshModelState()
         log("=== CoreML Harness launch ===")
         log("device: \(Self.hardwareModel()) / \(UIDevice.current.systemName) \(UIDevice.current.systemVersion)")
-        log("package: \(Self.packageRepo) — \(Self.packageVariant)")
+        log("package [apple]: \(ModelPackage.apple.repoLabel) — \(ModelPackage.apple.variantLabel)")
+        log("package [fp16]: \(ModelPackage.fp16.repoLabel) — \(ModelPackage.fp16.variantLabel)")
+        log("selected package: \(selectedPackage.pickerLabel)")
         log("baked size: \(Self.bakedSize); compute units: \(Self.computeUnitsLabel)")
         let partial = DownloadManager.shared.partialBytes()
         partialBytes = partial
         if partial > 0 && modelState != .ready {
-            log("partial download detected at launch: \(partial) of \(Self.packageZipBytes) bytes on disk — resume available")
+            log("partial download detected at launch: \(partial) of \(selectedPackage.zipBytes) bytes on disk — resume available")
         }
         DownloadManager.shared.reportCurrentState()
+    }
+
+    // MARK: - Package switching
+
+    func selectPackage(_ id: String) {
+        // The SwiftUI Picker binding may already have updated
+        // selectedPackageID by the time this runs; the real "already
+        // applied" test is whether the download manager is configured
+        // for this package.
+        let target = ModelPackage.named(id)
+        if id == selectedPackageID,
+           DownloadManager.shared.storagePrefix == target.storagePrefix { return }
+        guard !packageSwitchLocked else {
+            log("package switch to '\(id)' ignored: work in flight for '\(selectedPackageID)'")
+            return
+        }
+        selectedPackageID = id
+        UserDefaults.standard.set(id, forKey: "selectedPackageID")
+        let pkg = selectedPackage
+        DownloadManager.shared.configure(url: pkg.zipURL, expectedBytes: pkg.zipBytes,
+                                         storagePrefix: pkg.storagePrefix)
+        partialBytes = DownloadManager.shared.partialBytes()
+        resumedFromBytes = 0
+        downloadFraction = pkg.zipBytes > 0 ? Double(partialBytes) / Double(pkg.zipBytes) : 0
+        statusLine = ""
+        compileSummary = nil
+        refreshModelState()
+        log("selected package: \(pkg.pickerLabel) — \(pkg.variantLabel)")
     }
 
     // MARK: - Download manager wiring (Build 2: background + resumable)
 
     private func wireDownloadManager() {
         let manager = DownloadManager.shared
-        manager.configure(url: Self.packageURL, expectedBytes: Self.packageZipBytes)
+        let pkg = selectedPackage
+        manager.configure(url: pkg.zipURL, expectedBytes: pkg.zipBytes,
+                          storagePrefix: pkg.storagePrefix)
         manager.attach(
             onLog: { [weak self] line in
                 self?.log(line)
@@ -123,6 +238,7 @@ final class HarnessEngine: ObservableObject {
                 Task { @MainActor in
                     guard let self else { return }
                     if self.modelState != .ready && self.modelState != .unzipping {
+                        if case .compiling = self.modelState { return }
                         self.modelState = .downloading
                         self.statusLine = "Downloading model package…"
                     }
@@ -153,12 +269,14 @@ final class HarnessEngine: ObservableObject {
 
     private func handleDownloadedFile(_ file: URL) {
         ContinuedDownload.finish(success: true)
+        let pkg = selectedPackage
+        let zip = zipURL(for: pkg)
         do {
             let fm = FileManager.default
-            if fm.fileExists(atPath: zipURL.path) { try fm.removeItem(at: zipURL) }
-            try fm.moveItem(at: file, to: zipURL)
-            let size = (try? fm.attributesOfItem(atPath: zipURL.path)[.size] as? NSNumber)?.int64Value ?? -1
-            log("download complete: \(size) bytes on disk (expected \(Self.packageZipBytes))")
+            if fm.fileExists(atPath: zip.path) { try fm.removeItem(at: zip) }
+            try fm.moveItem(at: file, to: zip)
+            let size = (try? fm.attributesOfItem(atPath: zip.path)[.size] as? NSNumber)?.int64Value ?? -1
+            log("download complete: \(size) bytes on disk (expected \(pkg.zipBytes))")
             partialBytes = 0
             resumedFromBytes = 0
             unzipModel()
@@ -171,20 +289,41 @@ final class HarnessEngine: ObservableObject {
     func refreshModelState() {
         if resourcesAreComplete() {
             modelState = .ready
-        } else if modelState != .downloading && modelState != .unzipping {
-            modelState = .missing
+            loadCompileSummaryIfPresent()
+        } else {
+            switch modelState {
+            case .downloading, .unzipping, .compiling: break
+            default: modelState = .missing
+            }
         }
         if modelState != .downloading {
             partialBytes = DownloadManager.shared.partialBytes()
         }
+        // The fp16 package is extracted but its compiled set is missing
+        // or incomplete (e.g. the app was killed mid-compile): resume
+        // compilation automatically — it is local, no network involved.
+        if selectedPackage.needsCompile && modelState == .missing {
+            ensureCompiledIfNeeded()
+        }
     }
 
+    /// The ACTIVE resources dir holds everything the pipeline loads:
+    /// five .mlmodelc + tokenizer files.
     private func resourcesAreComplete() -> Bool {
         let fm = FileManager.default
-        let expected = ["TextEncoder.mlmodelc", "TextEncoder2.mlmodelc",
-                        "UnetChunk1.mlmodelc", "UnetChunk2.mlmodelc",
-                        "VAEDecoder.mlmodelc", "vocab.json", "merges.txt"]
-        return expected.allSatisfy { fm.fileExists(atPath: resourcesURL.appendingPathComponent($0).path) }
+        let dir = activeResourcesURL(for: selectedPackage)
+        let expected = Self.modelNames.map { "\($0).mlmodelc" } + ["vocab.json", "merges.txt"]
+        return expected.allSatisfy { fm.fileExists(atPath: dir.appendingPathComponent($0).path) }
+    }
+
+    /// The extracted (unzipped) set: .mlmodelc for Apple's package,
+    /// .mlpackage for ours.
+    private func extractedAreComplete(for pkg: ModelPackage) -> Bool {
+        let fm = FileManager.default
+        let dir = extractedURL(for: pkg)
+        let ext = pkg.needsCompile ? "mlpackage" : "mlmodelc"
+        let expected = Self.modelNames.map { "\($0).\(ext)" } + ["vocab.json", "merges.txt"]
+        return expected.allSatisfy { fm.fileExists(atPath: dir.appendingPathComponent($0).path) }
     }
 
     // MARK: - Logging
@@ -218,13 +357,14 @@ final class HarnessEngine: ObservableObject {
         case .missing, .failed: break
         default: return
         }
+        let pkg = selectedPackage
         let already = DownloadManager.shared.partialBytes()
         resumedFromBytes = already
         partialBytes = already
         modelState = .downloading
-        downloadFraction = Self.packageZipBytes > 0 ? Double(already) / Double(Self.packageZipBytes) : 0
+        downloadFraction = pkg.zipBytes > 0 ? Double(already) / Double(pkg.zipBytes) : 0
         statusLine = already > 0 ? "Resuming download…" : "Downloading model package…"
-        log("download start requested: \(Self.packageURL.absoluteString) (\(Self.packageZipBytes) bytes); already on disk: \(already) bytes")
+        log("download start requested: \(pkg.zipURL.absoluteString) (\(pkg.zipBytes) bytes); already on disk: \(already) bytes")
         DownloadManager.shared.startOrResume { [weak self] outcome in
             Task { @MainActor in
                 guard let self else { return }
@@ -235,8 +375,10 @@ final class HarnessEngine: ObservableObject {
                     // processing task so the system progress popup shows
                     // while the app is backgrounded (André's standing
                     // rule, 2026-11-29).
-                    ContinuedDownload.submit(expectedBytes: Self.packageZipBytes,
-                                             log: { [weak self] line in self?.log(line) })
+                    ContinuedDownload.submit(
+                        expectedBytes: pkg.zipBytes,
+                        subtitle: "CoreML Harness — \(pkg.pickerLabel) (\(pkg.sizeText))",
+                        log: { [weak self] line in self?.log(line) })
                 case .alreadyActive, .alreadyComplete:
                     break
                 }
@@ -245,11 +387,12 @@ final class HarnessEngine: ObservableObject {
     }
 
     private func unzipModel() {
+        let pkg = selectedPackage
         modelState = .unzipping
         statusLine = "Unzipping model package…"
         log("unzip start")
-        let zip = zipURL
-        let dest = documentsURL.appendingPathComponent("coreml-sdxl-ios")
+        let zip = zipURL(for: pkg)
+        let dest = resourcesBaseURL(for: pkg)
         Task.detached(priority: .userInitiated) {
             do {
                 let fm = FileManager.default
@@ -258,10 +401,14 @@ final class HarnessEngine: ObservableObject {
                 try fm.unzipItem(at: zip, to: dest)
                 try? fm.removeItem(at: zip)
                 await MainActor.run {
-                    if self.resourcesAreComplete() {
-                        self.modelState = .ready
-                        self.statusLine = ""
-                        self.log("unzip complete; resources verified at \(self.resourcesURL.path)")
+                    if self.extractedAreComplete(for: pkg) {
+                        self.log("unzip complete; resources verified at \(self.extractedURL(for: pkg).path)")
+                        if pkg.needsCompile {
+                            self.ensureCompiledIfNeeded()
+                        } else {
+                            self.modelState = .ready
+                            self.statusLine = ""
+                        }
                     } else {
                         self.modelState = .failed("Unzip finished but resources are incomplete")
                         self.log("unzip INCOMPLETE: expected files missing under \(dest.path)")
@@ -277,16 +424,102 @@ final class HarnessEngine: ObservableObject {
     }
 
     func deleteModel() {
+        let pkg = selectedPackage
         let fm = FileManager.default
         DownloadManager.shared.cancelAndDeleteAll()
         ContinuedDownload.finish(success: false)
         partialBytes = 0
         resumedFromBytes = 0
-        try? fm.removeItem(at: documentsURL.appendingPathComponent("coreml-sdxl-ios"))
-        try? fm.removeItem(at: zipURL)
+        compileSummary = nil
+        try? fm.removeItem(at: resourcesBaseURL(for: pkg))
+        try? fm.removeItem(at: zipURL(for: pkg))
         generatedImage = nil
         refreshModelState()
-        log("model deleted by user")
+        log("model deleted by user (package: \(pkg.pickerLabel))")
+    }
+
+    // MARK: - On-device .mlpackage compilation (fp16 package)
+
+    private func loadCompileSummaryIfPresent() {
+        guard selectedPackage.needsCompile, compileSummary == nil else { return }
+        let url = compiledURL(for: selectedPackage).appendingPathComponent("compile-times.txt")
+        if let text = try? String(contentsOf: url, encoding: .utf8), !text.isEmpty {
+            compileSummary = text
+        }
+    }
+
+    /// Compile each .mlpackage in the extracted set to a .mlmodelc in the
+    /// compiled dir (MLModel.compileModel), once; results are cached on
+    /// disk, so this runs only for a fresh download or an interrupted
+    /// compile. Per-model times are logged and stored — they are part of
+    /// the fp16 package's cold-load story.
+    func ensureCompiledIfNeeded() {
+        let pkg = selectedPackage
+        guard pkg.needsCompile, !isCompiling else { return }
+        guard extractedAreComplete(for: pkg) else { return }
+        guard !resourcesAreComplete() else { return }
+        isCompiling = true
+        modelState = .compiling("starting…")
+        statusLine = "Compiling models on-device…"
+        log("on-device .mlpackage compilation started (one-time; results are cached)")
+        let extracted = extractedURL(for: pkg)
+        let compiled = compiledURL(for: pkg)
+        Task.detached(priority: .userInitiated) {
+            var lines: [String] = []
+            let totalStart = Date()
+            do {
+                let fm = FileManager.default
+                try fm.createDirectory(at: compiled, withIntermediateDirectories: true)
+                for (i, name) in Self.modelNames.enumerated() {
+                    let dst = compiled.appendingPathComponent("\(name).mlmodelc")
+                    if fm.fileExists(atPath: dst.path) {
+                        lines.append("\(name): cached")
+                        continue
+                    }
+                    await MainActor.run {
+                        self.modelState = .compiling("\(name) (\(i + 1)/\(Self.modelNames.count))")
+                    }
+                    let src = extracted.appendingPathComponent("\(name).mlpackage")
+                    let t0 = Date()
+                    let tmp = try await MLModel.compileModel(at: src)
+                    if fm.fileExists(atPath: dst.path) { try fm.removeItem(at: dst) }
+                    try fm.moveItem(at: tmp, to: dst)
+                    lines.append(String(format: "%@: %.1f s", name, Date().timeIntervalSince(t0)))
+                }
+                for tf in ["vocab.json", "merges.txt"] {
+                    let dst = compiled.appendingPathComponent(tf)
+                    if !fm.fileExists(atPath: dst.path) {
+                        try fm.copyItem(at: extracted.appendingPathComponent(tf), to: dst)
+                    }
+                }
+                let total = Date().timeIntervalSince(totalStart)
+                let summary = lines.joined(separator: "; ")
+                    + String(format: "; TOTAL %.1f s", total)
+                try? summary.write(to: compiled.appendingPathComponent("compile-times.txt"),
+                                   atomically: true, encoding: .utf8)
+                await MainActor.run {
+                    self.isCompiling = false
+                    self.compileSummary = summary
+                    for line in lines { self.log("compile: \(line)") }
+                    self.log(String(format: "on-device compilation TOTAL: %.1f s (cached in compiled/)", total))
+                    if self.resourcesAreComplete() {
+                        self.modelState = .ready
+                        self.statusLine = ""
+                        self.log("compiled resources verified at \(compiled.path)")
+                    } else {
+                        self.modelState = .failed("Compilation finished but compiled resources are incomplete")
+                        self.log("compilation INCOMPLETE: expected files missing under \(compiled.path)")
+                    }
+                }
+            } catch {
+                await MainActor.run {
+                    self.isCompiling = false
+                    self.modelState = .failed("On-device compilation failed: \(error.localizedDescription)")
+                    self.statusLine = ""
+                    self.log("compilation FAILED: \(error.localizedDescription)")
+                }
+            }
+        }
     }
 
     // MARK: - Memory measurement
@@ -363,17 +596,23 @@ final class HarnessEngine: ObservableObject {
         lastStepSeconds = 0
         statusLine = "Loading model…"
 
-        let resources = resourcesURL
+        let pkg = selectedPackage
+        let resources = activeResourcesURL(for: pkg)
         let promptText = prompt
         let steps = stepCount
         let reduce = reduceMemory
         let seedValue = seed
         let guidance = guidanceScale
+        let compileNote = compileSummary
         let runNumber = UserDefaults.standard.integer(forKey: "completedRuns") + 1
         let availAtStart = os_proc_available_memory()
         let footprintAtStart = Self.physFootprintBytes()
 
         log("--- run #\(runNumber) (\(runNumber == 1 ? "COLD: first load includes on-device Core ML compile" : "warm")) ---")
+        log("package: \(pkg.pickerLabel) — \(pkg.variantLabel)")
+        if let compileNote {
+            log("on-device .mlpackage compile (one-time, cached): \(compileNote)")
+        }
         log("prompt: \"\(promptText)\" steps=\(steps) seed=\(seedValue) guidance=\(guidance) scheduler=DPM-Solver++ (karras) reduceMemory=\(reduce)")
         log("available memory at start: \(availAtStart) bytes; footprint at start: \(footprintAtStart) bytes")
 
@@ -403,6 +642,7 @@ final class HarnessEngine: ObservableObject {
         Task.detached(priority: .userInitiated) {
             var lines: [String] = []
             func note(_ s: String) { lines.append(s) }
+            note("package: \(pkg.pickerLabel) — \(pkg.variantLabel)")
 
             let initStart = Date()
             do {
@@ -514,6 +754,3 @@ final class HarnessEngine: ObservableObject {
         }
     }
 }
-
-// Build 1's foreground DownloadDelegate was removed in Build 2: downloads
-// are owned by DownloadManager (background URLSession, chunked, resumable).
