@@ -1,5 +1,38 @@
 # CoreML Harness — Finish Runbook
 
+## BUILD 3 ADDENDUM (2026-12-08) — Phase 1 fp16 package + a zsign seal trap
+
+Build 3 (CFBundleVersion 3, commit a4c444e, CI 48190188180 green,
+ASC build VALID, Internal Testers, André INSTALLED) adds the Phase 1
+package picker: 'Apple iOS (4-bit)' vs 'Ours fp16 (Modal)' — stock SDXL
+converted on Modal (ml-stable-diffusion 1.1.0, fp16, SPLIT_EINSUM,
+chunked UNet, latent 96x96, fp16-fix VAE, NO quantization; zip
+6,880,984,495 B, sha256 f0ad8d2a…d7616), served with HTTP Range from a
+Modal web function (`coreml-sdxl-fp16-serve`, STOP IT after André's
+download completes). The fp16 zip ships .mlpackage files; the harness
+compiles them to .mlmodelc on-device (MLModel.compileModel, one-time,
+cached, per-model times logged). Conversion details + workarounds:
+~/workspace/coreml-phase1/ (convert.py header + patch_chunk.py).
+
+**ZSIGN TRAP (cost one rejected upload, error 90034):** the first
+Build 3 IPA, signed exactly per the chain below into signing/stage1,
+came back 90034 "not signed using an Apple submission certificate".
+Root cause found by parsing the CodeDirectory: special slot -1 did NOT
+equal sha256(Info.plist) — a broken seal, produced by zsign in that
+directory/run (mechanism unproven; a repeat signing in a fresh
+directory, build/t1, produced a perfect seal). LESSON: after signing,
+ALWAYS verify the seal before uploading — check CodeDirectory special
+slots (-1 Info.plist, -3 CodeResources, -5/-7 entitlements) and the
+CodeResources file hashes against the signed app (a ~40-line Python
+Mach-O parse; b2/b3 examples were verified this way). If the seal is
+bad, re-sign ONCE from the unsigned artifact in a FRESH directory and,
+if zsign's own archiving misbehaves, zip the Payload/ yourself — the
+signed .app directory is the deliverable, the IPA is just its zip.
+The good Build 3 IPA was produced exactly that way (signed once in
+build/t1, zipped with `zip -qr -X`, re-verified from the extraction).
+
+---
+
 ## BUILD 2 ADDENDUM (2026-12-06) — resumable background download
 
 André's report after three failed 3.05 GB attempts: Build 1's download was
