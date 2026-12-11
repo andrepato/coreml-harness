@@ -5,10 +5,12 @@ import ZIPFoundation
 import UIKit
 import Photos
 
-/// A downloadable model package the harness can run. Build 3 has two,
+/// A downloadable model package the harness can run. Build 4 has three,
 /// forming the Phase 1 controlled experiment: identical model, identical
 /// recipe (SPLIT_EINSUM, chunked UNet, 96x96 latent, fp16-fix VAE) —
-/// the ONLY difference is weight precision.
+/// the ONLY difference is weight precision. The 6-bit package is the
+/// iPhone recipe: it targets the 6 GB iPhone 12 Pro, so reduceMemory
+/// defaults ON while it is the active package.
 struct ModelPackage {
     let id: String
     let pickerLabel: String
@@ -55,8 +57,29 @@ struct ModelPackage {
         resourcesDirName: "coreml-sdxl-fp16_split_einsum",
         needsCompile: true)
 
+    /// The iPhone recipe: our Phase 1 conversion with the text encoders
+    /// and UNet chunks palettized to 6 bits (kmeans; the VAE decoder
+    /// stays fp16 — ml-stable-diffusion never palettizes it). Sized for
+    /// the 6 GB iPhone 12 Pro with reduceMemory. URL/bytes pinned from
+    /// the 6-bit manifest (see ~/workspace/coreml-phase1). SIXBIT-PIN
+    static let sixBit = ModelPackage(
+        id: "6bit",
+        pickerLabel: "SDXL 6-bit — iPhone",
+        repoLabel: "stabilityai/stable-diffusion-xl-base-1.0, converted on Modal (6-bit)",
+        variantLabel: "6-bit kmeans palettized TE + UNet chunks (SPLIT_EINSUM, chunked UNet, fp16-fix VAE in fp16)",
+        zipBytes: 2_778_068_914, // manifest-6bit sha256 9a18b3d77c7d84ecef14c3d94508bd120689f1beec9b618924006b13531fcde0
+        zipURL: URL(string: "https://andre-pato--coreml-sdxl-fp16-serve-serve.us-east.modal.run/coreml-sdxl-6bit.zip")!,
+        storagePrefix: "model-6bit",
+        resourcesRootName: "coreml-sdxl-6bit",
+        resourcesDirName: "coreml-sdxl-6bit_split_einsum",
+        needsCompile: true)
+
     static func named(_ id: String) -> ModelPackage {
-        id == fp16.id ? fp16 : apple
+        switch id {
+        case fp16.id: return fp16
+        case sixBit.id: return sixBit
+        default: return apple
+        }
     }
 }
 
@@ -165,6 +188,7 @@ final class HarnessEngine: ObservableObject {
 
     init() {
         selectedPackageID = UserDefaults.standard.string(forKey: "selectedPackageID") ?? ModelPackage.apple.id
+        applyReduceMemoryDefault(for: selectedPackage)
         logFileURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("harness-log.txt")
         if let existing = try? String(contentsOf: logFileURL, encoding: .utf8) {
@@ -176,6 +200,7 @@ final class HarnessEngine: ObservableObject {
         log("device: \(Self.hardwareModel()) / \(UIDevice.current.systemName) \(UIDevice.current.systemVersion)")
         log("package [apple]: \(ModelPackage.apple.repoLabel) — \(ModelPackage.apple.variantLabel)")
         log("package [fp16]: \(ModelPackage.fp16.repoLabel) — \(ModelPackage.fp16.variantLabel)")
+        log("package [6bit]: \(ModelPackage.sixBit.repoLabel) — \(ModelPackage.sixBit.variantLabel)")
         log("selected package: \(selectedPackage.pickerLabel)")
         log("baked size: \(Self.bakedSize); compute units: \(Self.computeUnitsLabel)")
         let partial = DownloadManager.shared.partialBytes()
@@ -187,6 +212,15 @@ final class HarnessEngine: ObservableObject {
     }
 
     // MARK: - Package switching
+
+    /// Package-driven default for the reduce-memory toggle: ON for the
+    /// 6-bit iPhone package (it has to fit a 6 GB phone), OFF for the
+    /// iPad packages (the Phase 0/1 benchmark configuration). Applied
+    /// when a package becomes active; the user can still flip the
+    /// toggle afterwards, and the run header logs the state used.
+    private func applyReduceMemoryDefault(for pkg: ModelPackage) {
+        reduceMemory = (pkg.id == ModelPackage.sixBit.id)
+    }
 
     func selectPackage(_ id: String) {
         // The SwiftUI Picker binding may already have updated
@@ -203,6 +237,7 @@ final class HarnessEngine: ObservableObject {
         selectedPackageID = id
         UserDefaults.standard.set(id, forKey: "selectedPackageID")
         let pkg = selectedPackage
+        applyReduceMemoryDefault(for: pkg)
         DownloadManager.shared.configure(url: pkg.zipURL, expectedBytes: pkg.zipBytes,
                                          storagePrefix: pkg.storagePrefix)
         partialBytes = DownloadManager.shared.partialBytes()

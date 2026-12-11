@@ -42,9 +42,9 @@ struct ContentView: View {
 
     private var introCard: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("Phase 0 + 1: Core ML SDXL on the Neural Engine")
+            Text("Phase 0 + 1 + iPhone: Core ML SDXL on the Neural Engine")
                 .font(.headline)
-            Text("Same stock SDXL base, two packages. Phase 0 proved Apple's pre-converted iOS package (MBP ~4-bit palettized) runs fast (1.56 s/step) but produces a smeared image. Phase 1 asks: does the SAME model at fp16 — converted by us on Modal, no palettization — produce a CORRECT image through the same pipeline?")
+            Text("Same stock SDXL base, three packages. Phase 0 proved Apple's pre-converted iOS package (MBP ~4-bit palettized) runs fast (1.56 s/step) but produces a smeared image. Phase 1 asks: does the SAME model at fp16 — converted by us on Modal, no palettization — produce a CORRECT image through the same pipeline? The 6-bit package is the iPhone recipe: same conversion, palettized to 6 bits so it can fit a 6 GB iPhone 12 Pro (reduce-memory defaults ON for it).")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
             Text("Baked size: 768x768 (latent 96x96). Benchmark: \"Swedish Girl\", 20 steps, seed 42, guidance 7.0, DPM-Solver++ Karras.")
@@ -62,6 +62,7 @@ struct ContentView: View {
             Picker("Package", selection: $engine.selectedPackageID) {
                 Text(ModelPackage.apple.pickerLabel).tag(ModelPackage.apple.id)
                 Text(ModelPackage.fp16.pickerLabel).tag(ModelPackage.fp16.id)
+                Text(ModelPackage.sixBit.pickerLabel).tag(ModelPackage.sixBit.id)
             }
             .pickerStyle(.segmented)
             .disabled(engine.packageSwitchLocked)
@@ -96,7 +97,7 @@ struct ContentView: View {
                 Text("Unzipping…").font(.footnote)
             case .compiling(let what):
                 ProgressView()
-                Text("Compiling \(what) on-device — one-time, results are cached. The fp16 package ships .mlpackage files; the pipeline needs compiled .mlmodelc.")
+                Text("Compiling \(what) on-device — one-time, results are cached. Our packages ship .mlpackage files; the pipeline needs compiled .mlmodelc.")
                     .font(.footnote)
             case .ready:
                 Label("Model ready", systemImage: "checkmark.circle.fill")
