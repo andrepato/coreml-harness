@@ -188,12 +188,12 @@ final class HarnessEngine: ObservableObject {
 
     init() {
         selectedPackageID = UserDefaults.standard.string(forKey: "selectedPackageID") ?? ModelPackage.apple.id
-        applyReduceMemoryDefault(for: selectedPackage)
         logFileURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("harness-log.txt")
         if let existing = try? String(contentsOf: logFileURL, encoding: .utf8) {
             logText = existing
         }
+        applyReduceMemoryDefault(for: selectedPackage)
         wireDownloadManager()
         refreshModelState()
         log("=== CoreML Harness launch ===")
