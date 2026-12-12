@@ -1,5 +1,63 @@
 # CoreML Harness — Finish Runbook
 
+## BUILD 5 ADDENDUM (2026-12-12) — SD 1.5 package for the 4 GB iPhone 13
+
+Build 5 (CFBundleVersion 5, commit db7b10a, CI 48966495332 green, ASC
+build e5495bed VALID, Internal Testers, André INSTALLED) adds the
+fourth package: 'SD 1.5 — iPhone 13'. André's iPhone 13 (iPhone14,5)
+jetsam-killed every SDXL generation during pipeline load (app gets
+~2.13 GB there); SD 1.5 is the tier that fits.
+
+Package (verified from primary sources + the downloaded zip):
+apple/coreml-stable-diffusion-v1-5-palettized, file
+coreml-stable-diffusion-v1-5-palettized_split_einsum_v2_compiled.zip,
+1,565,721,769 B, sha256
+49a6ac1f62e12a2b3e426730d686fa466e30cba11c03b85305775714fb9814ec.
+Apple's card: 6-bit palettized weights "for iOS 17 or macOS 14",
+SPLIT_EINSUM_V2, pre-compiled .mlmodelc (needsCompile=false). The
+main v1-5 repo ships NO zip (folders only) and its fp16 set (~2.2 GB)
+would not fit the 13 — the palettized zip is the right variant.
+Inventory inside the single top folder: TextEncoder 140,078,336 B
+(6-bit), Unet 648,213,202 B (6-bit, single non-chunked), VAEDecoder
+99,178,100 B (fp16), VAEEncoder 68,481,276 B, SafetyChecker
+608,370,186 B (fp16, shipped but never loaded), vocab/merges.
+Pipeline-loaded set ≈ 956 MB; baked 512x512 (latent 64x64).
+
+Harness changes:
+- ModelPackage is now fully per-package: modelNames manifest,
+  bakedSizeLabel (launch + run-header logs read it from the package),
+  isXL, reduceMemoryDefault (replaces the 6-bit special case; ON for
+  6-bit + SD 1.5), disablesSafetyChecker, zipSHA256 (all four pinned;
+  Apple's XL hash computed from the Phase 0 zip on disk).
+- Generation runs through StableDiffusionPipelineProtocol: XL via
+  StableDiffusionXLPipeline, 1.x via StableDiffusionPipeline
+  (resourcesAt:controlNet:configuration:disableSafety:reduceMemory:).
+  mlsd 1.1.0's 1.x resource loader auto-detects chunked vs single
+  UNet and loads SafetyChecker/VAEEncoder only if present; for SD 1.5
+  the harness passes disableSafety: true so the 608 MB checker is
+  never loaded (the SDXL packages ship none — same semantics).
+  PipelineConfiguration is shared by both pipelines, so the benchmark
+  config + Measurements format are byte-identical.
+- SHA-256 VERIFY GATE (from André's iPhone 13 log: a failed unzip
+  discarded a byte-exact 2.78 GB zip and forced a full re-download):
+  handleDownloadedFile now verifies the assembled zip (streamed
+  CryptoKit SHA-256, new .verifying state) before unzipping. Match →
+  zip kept; unzip failure keeps it too and the UI offers "Retry
+  unzip (no re-download)" (retryUnzip re-verifies, then unzips).
+  Mismatch → zip discarded, re-download. refreshModelState also
+  offers the retry when a size-matched zip is found on disk at
+  launch. Picker switched segmented → menu (4 packages).
+- DownloadManager.initialStoragePrefix now maps the persisted
+  selection through ModelPackage (was fp16/apple only).
+
+Ship chain as before: sign ONCE in fresh dir build/t5 (in place, no
+-o), verify_seal.py SEAL VALID (also re-verified from the IPA
+extraction), upload COMPLETE with zero errors/warnings, poll VALID,
+finalize: encryption already false (PATCH 409 = already set),
+Internal Testers assigned, André INSTALLED.
+
+---
+
 ## BUILD 4 ADDENDUM (2026-12-11/12) — universal app + SDXL 6-bit iPhone package
 
 Build 4 (CFBundleVersion 4, commits 6236216 + e899d1c, CI 48902594279
