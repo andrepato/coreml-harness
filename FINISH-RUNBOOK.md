@@ -1,5 +1,53 @@
 # CoreML Harness — Finish Runbook
 
+## BUILD 4 ADDENDUM (2026-12-11/12) — universal app + SDXL 6-bit iPhone package
+
+Build 4 (CFBundleVersion 4, commits 6236216 + e899d1c, CI 48902594279
+green, ASC build VALID, Internal Testers, André INSTALLED) makes the
+harness UNIVERSAL (TARGETED_DEVICE_FAMILY "1,2") so it reaches André's
+iPhone 12 Pro, and adds the third package: 'SDXL 6-bit — iPhone'.
+
+The 6-bit package (~/workspace/coreml-phase1/convert6.py, Modal app
+coreml-sdxl-6bit, STOPPED after the run): same conversion as Phase 1
+EXCEPT 6-bit kmeans palettization. Two conversion facts worth keeping:
+(1) mlsd 1.1.0's `--quantize-nbits` does NOT palettize chunked UNet
+outputs — quantize_weights() only touches packages named
+text_encoder/text_encoder_2/unet, so with --chunk-unet it would
+palettize only the unshipped monolith. convert6.py therefore applies
+mlsd's exact OpPalettizerConfig (kmeans, nbits=6, gather excluded) as a
+post-step to the shipped packages: TextEncoder, TextEncoder2,
+UnetChunk1, UnetChunk2. The VAE decoder is never palettized by mlsd
+and stays fp16. (2) Palettization is SLOW: function wall 4,686.6 s
+(peak RAM 22.25 GiB); the two UNet chunks took ~50 min each.
+Result: TextEncoder 140,042,903 B; TextEncoder2 601,052,453 B;
+UnetChunk1 972,150,866 B; UnetChunk2 964,077,751 B; VAEDecoder
+99,156,346 B (all spec v7, weights present); zip 2,778,068,914 B,
+sha256 9a18b3d77c7d84ecef14c3d94508bd120689f1beec9b618924006b13531fcde0.
+Served by the SAME Modal serve app (coreml-sdxl-fp16-serve) at
+/coreml-sdxl-6bit.zip — both routes re-verified HTTP 206 after the
+redeploy; STOP the serve app only after André has downloaded BOTH zips.
+In the harness, the 6-bit package defaults reduceMemory ON when active
+(the toggle stays adjustable; the run header logs the state used).
+
+Ship-chain lessons from this build:
+- CI caught a real Swift error in the first attempt (run 48902296549):
+  calling a method in init() before all stored properties are
+  initialized. Fixed by moving the call after logFileURL assignment.
+- ZSIGN OUTPUT TRAP: `zsign -o <name>.app` is pathological — it wrote
+  a 21 GB runaway file (killed + deleted). ALWAYS sign in place (no
+  -o) and zip the Payload yourself, as in the Build 3 addendum.
+- The seal check is now a saved script: signing/verify_seal.py
+  (special slots -1/-3/-5/-7, all code pages, CodeResources hashes).
+  One subtlety it encodes: the final code page is hashed only up to
+  codeLimit (bytes beyond are the signature blob) — hashing the full
+  file page falsely reports a broken seal.
+- Modal client from this VM needs python-socks installed in the venv
+  (egress proxy): pip install 'python-socks[asyncio]' into
+  ~/workspace/coreml-phase1/.venv, else "Could not connect to the
+  Modal server."
+
+---
+
 ## BUILD 3 ADDENDUM (2026-12-08) — Phase 1 fp16 package + a zsign seal trap
 
 Build 3 (CFBundleVersion 3, commit a4c444e, CI 48190188180 green,
