@@ -22,7 +22,7 @@ targets:
       properties:
         CFBundleDisplayName: CoreML Harness
         CFBundleShortVersionString: "1.0"
-        CFBundleVersion: "4"
+        CFBundleVersion: "5"
         ITSAppUsesNonExemptEncryption: false
         UIBackgroundModes:
           - processing
@@ -41,7 +41,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.andrepato.coremlharness
         PRODUCT_NAME: CoreMLHarness
         MARKETING_VERSION: "1.0"
-        CURRENT_PROJECT_VERSION: "4"
+        CURRENT_PROJECT_VERSION: "5"
         TARGETED_DEVICE_FAMILY: "1,2"
         SWIFT_VERSION: "5.0"
         CODE_SIGNING_ALLOWED: "NO"

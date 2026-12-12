@@ -49,8 +49,8 @@ final class DownloadManager: NSObject, URLSessionDownloadDelegate {
     /// so the initial prefix comes from the same persisted selection the
     /// engine will read.
     static var initialStoragePrefix: String {
-        UserDefaults.standard.string(forKey: "selectedPackageID") == "fp16"
-            ? "model-fp16" : "model-apple"
+        let id = UserDefaults.standard.string(forKey: "selectedPackageID") ?? ModelPackage.apple.id
+        return ModelPackage.named(id).storagePrefix
     }
 
     enum StartOutcome {
